@@ -51,6 +51,15 @@ test('an expired session notifies the app without retrying the request', async t
   assert.equal(fetch.mock.callCount(), 1)
 })
 
+test('a rejected sign-in shows its error without clearing the current session state', async t => {
+  const events = []
+  globalThis.window = { dispatchEvent: event => events.push(event.type) }
+  t.after(() => { delete globalThis.window })
+  t.mock.method(globalThis, 'fetch', async () => json({ error: 'Кіру мүмкін болмады.' }, 401))
+  await assert.rejects(api('/api/auth/login', {}), { message: 'Кіру мүмкін болмады.', status: 401 })
+  assert.deepEqual(events, [])
+})
+
 test('cancelling an old request does not retry or replace its abort reason', async t => {
   const controller = new AbortController()
   const fetch = t.mock.method(globalThis, 'fetch', async () => {

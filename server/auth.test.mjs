@@ -41,6 +41,63 @@ test('malformed phone values are validation errors and never create a booking',a
   assert.equal(f.db.prepare('SELECT count(*) n FROM appointments').get().n,0)
 })
 
+test('oversized forms receive a JSON 413 without saving data',async t=>{
+  const f=await fixture(t)
+  const response=await f.request('/api/appointments',{issue:'a'.repeat(130000)})
+  assert.equal(response.status,413)
+  assert.equal(response.body.error,'Сұрау тым үлкен.')
+  assert.equal(f.db.prepare('SELECT count(*) n FROM appointments').get().n,0)
+  assert.equal((await f.request('/api/health')).status,200)
+})
+
+test('repeating a booking request returns the same ticket and creates one appointment',async t=>{
+  const f=await fixture(t)
+  const data={...f.booking(f.addDepartment()),requestKey:token()}
+  const replies=await Promise.all(Array.from({length:6},()=>f.request('/api/appointments',data)))
+  const created=replies.find(reply=>reply.status===201)
+  assert.equal(replies.filter(reply=>reply.status===201).length,1)
+  assert.match(created.body.accessToken,/^\d{6}$/)
+  for(const reply of replies.filter(reply=>reply!==created)) {
+    assert.equal(reply.status,200)
+    assert.deepEqual(reply.body,created.body)
+  }
+  assert.equal(f.db.prepare('SELECT COUNT(*) n FROM appointments').get().n,1)
+  assert.equal(f.db.prepare("SELECT COUNT(*) n FROM audit_events WHERE action='appointment.created'").get().n,1)
+  assert.equal(f.db.prepare('SELECT key_hash FROM appointment_requests').get().key_hash,digest(data.requestKey))
+  assert.equal(f.db.prepare('SELECT access_hash FROM appointments').get().access_hash,digest(created.body.accessToken))
+
+  const conflict=await f.request('/api/appointments',{...data,time:'10:00'})
+  assert.equal(conflict.status,409)
+  assert.equal(conflict.body.accessToken,undefined)
+  assert.equal((await f.request('/api/appointments',{...data,requestKey:token()})).status,409)
+  assert.equal((await f.request('/api/appointments',{...data,requestKey:'short'})).status,400)
+  f.db.prepare("UPDATE rate_limits SET hits=20 WHERE key LIKE 'booking:%'").run()
+  assert.equal((await f.request('/api/appointments',{...data,requestKey:token(),time:'10:00'})).status,429)
+  const recovered=await f.request('/api/appointments',data)
+  assert.equal(recovered.status,200)
+  assert.deepEqual(recovered.body,created.body)
+})
+
+test('a previously issued receipt survives privacy changes and cancellation without disclosing staff notes',async t=>{
+  const f=await fixture(t)
+  const {body:{policy}}=await f.request('/api/privacy')
+  const data={...f.booking(f.addDepartment()),requestKey:token(),consentVersion:policy.version}
+  const created=await f.request('/api/appointments',data)
+  assert.equal(created.status,201)
+  f.db.prepare("UPDATE app_settings SET value='Updated privacy text' WHERE key='privacyText'").run()
+  f.db.prepare("UPDATE appointments SET note='Internal note' WHERE id=?").run(created.body.appointment.id)
+  assert.equal((await f.request('/api/tickets/lookup/cancel',{phone:data.phone,accessToken:created.body.accessToken})).status,200)
+
+  const replay=await f.request('/api/appointments',data)
+  assert.equal(replay.status,200)
+  assert.equal(replay.body.accessToken,created.body.accessToken)
+  assert.equal(replay.body.appointment.id,created.body.appointment.id)
+  assert.equal(replay.body.appointment.status,'cancelled')
+  assert.equal(replay.body.appointment.note,'')
+  assert.equal(f.db.prepare('SELECT COUNT(*) n FROM appointments').get().n,1)
+  assert.equal((await f.request('/api/appointments',{...data,requestKey:token()})).status,409)
+})
+
 test('revoked sessions cannot finish writes that are still receiving their body',async t=>{
   for(const role of ['staff','admin']) await t.test(role,async t=>{
     const f=await fixture(t),user=f.addUser(role),d=f.addDepartment()
@@ -182,6 +239,42 @@ test('department assignments isolate staff records and mutations',async t=>{
   assert.equal((await f.request(`/api/staff/appointments/${second.body.appointment.id}`,patch,{cookie,method:'PATCH'})).status,403)
   assert.equal((await f.request(`/api/staff/appointments/${first.body.appointment.id}`,patch,{cookie,method:'PATCH'})).status,200)
 })
+
+test('booking notifications follow department access and are marked read per account',async t=>{
+  const f=await fixture(t),a=f.addDepartment(),b=f.addDepartment('Екінші бөлім')
+  const staff=f.addUser('staff'),admin=f.addUser()
+  f.db.prepare('INSERT INTO staff_departments VALUES (?,?)').run(staff.id,a)
+  const staffCookie=(await f.request('/api/auth/login',staff)).cookie
+  const adminCookie=(await f.request('/api/auth/login',admin)).cookie
+  const path='/api/staff/notifications'
+  const list=async cookie=>(await f.request(path,undefined,{cookie})).body
+  const read=(id,cookie)=>f.request(`${path}/${id}/read`,{},{cookie})
+  assert.equal((await f.request(path)).status,401)
+  assert.deepEqual(await list(staffCookie),{unreadCount:0,notifications:[]})
+
+  const payload={...f.booking(a),requestKey:token()}
+  const first=await f.request('/api/appointments',payload)
+  const replay=await f.request('/api/appointments',payload)
+  const second=await f.request('/api/appointments',f.booking(b))
+  assert.equal(first.status,201)
+  assert.equal(replay.status,200)
+  assert.equal(second.status,201)
+  const allowed=first.body.appointment
+  const restricted=second.body.appointment
+  const preview={id:allowed.id,number:allowed.number,departmentName:allowed.departmentName,date:allowed.date,time:allowed.time,unread:true}
+  assert.deepEqual(await list(staffCookie),{unreadCount:1,notifications:[preview]})
+  assert.equal((await list(adminCookie)).unreadCount,2)
+  assert.equal((await read(restricted.id,staffCookie)).status,403)
+
+  const opened=await read(allowed.id,staffCookie)
+  assert.equal(opened.status,200)
+  assert.deepEqual(opened.body.appointment,allowed)
+  assert.equal((await read(allowed.id,staffCookie)).status,200)
+  const newSession=(await f.request('/api/auth/login',staff)).cookie
+  assert.deepEqual(await list(newSession),{unreadCount:0,notifications:[{...preview,unread:false}]})
+  assert.equal((await list(adminCookie)).unreadCount,2)
+})
+
 test('disabling staff immediately revokes existing session',async t=>{
   const f=await fixture(t),admin=f.addUser(),staff=f.addUser('staff')
   const a=await f.request('/api/auth/login',admin),s=await f.request('/api/auth/login',staff)
@@ -284,6 +377,10 @@ test('visitor can submit online without an account or organization settings',asy
   assert.equal(result.body.appointment.status,'scheduled')
   assert.ok(result.body.accessToken)
   assert.equal(f.db.prepare('SELECT consent_text FROM appointments WHERE id=?').get(result.body.appointment.id).consent_text,DEFAULT_PRIVACY_TEXT)
+  const russian=await f.request('/api/appointments',{...f.booking(d),time:'10:00',consentLanguage:'ru',consentVersion:settings.body.settings.privacyVersion})
+  assert.equal(russian.status,201)
+  assert.match(settings.body.settings.privacyTextRu,/^Ваши имя/)
+  assert.equal(f.db.prepare('SELECT consent_text FROM appointments WHERE id=?').get(russian.body.appointment.id).consent_text,settings.body.settings.privacyTextRu)
 })
 test('empty installation has public intake on weekdays',()=>{
   const db=openStore(':memory:')

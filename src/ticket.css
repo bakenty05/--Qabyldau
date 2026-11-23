@@ -62,11 +62,19 @@
 @media(max-width:380px){.receipt-header{padding:22px 18px}.receipt-body{padding:18px 15px 15px}.receipt-schedule{padding:12px;gap:10px}.receipt-schedule strong{font-size:12px}.receipt-schedule .receipt-time{font-size:23px}.receipt-tear{margin:0 -15px}.receipt-checklist li{font-size:10px}.receipt-fields dd{font-size:13px}}
 @media print{
   .ticket,.receipt,.receipt *{-webkit-print-color-adjust:exact;print-color-adjust:exact}
-  body:has(.receipt) .booking>h2,body:has(.receipt) .booking>p,body:has(.receipt) .booking>span,.panel:has(>.ticket)>form,.panel:has(>.ticket)>.notice{display:none!important}
-  .ticket{max-width:440px!important;margin:0 auto!important}
+  main:has(.receipt) :is(.home,.interior){min-height:0;padding:0;overflow:visible}
+  .panel:has(>.ticket)>:is(form,.hint,.notice,.alert){display:none!important}
+  .ticket{max-width:640px!important;margin:0 auto!important}
   .receipt{border:1px solid #bfd6e7;box-shadow:none;break-inside:avoid}
-  .ticket .receipt-private{display:block!important}
-  .ticket .receipt-private>*{display:block!important}
-  .ticket .receipt-private summary{display:none!important}
-  .ticket .receipt-private p{margin-top:0}
+  .receipt-header{padding-block:18px}
+  .receipt-kicker{margin-top:12px}
+  .receipt-body{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px 20px;padding-block:16px}
+  .receipt-schedule,.receipt-footer{grid-column:1/-1}
+  .receipt-fields{grid-column:1;grid-row:2;margin:0}
+  .receipt-fields>div+div{margin-top:10px}
+  .receipt-tear{display:none}
+  .receipt-checklist{grid-column:1;grid-row:3;padding:0}
+  .receipt-checklist ul{gap:6px}
+  .receipt-private{grid-column:2;grid-row:2/4;align-self:start}
+  .receipt-footer{margin:0}
 }

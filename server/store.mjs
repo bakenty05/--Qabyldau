@@ -60,6 +60,15 @@ export function openStore(path = process.env.STAFF_DB_PATH || '.data/staff.sqlit
       note TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
     CREATE UNIQUE INDEX IF NOT EXISTS appointment_slot ON appointments(department_id,date,time) WHERE status <> 'cancelled';
     CREATE INDEX IF NOT EXISTS appointment_phone_access ON appointments(phone,access_hash);
+    CREATE TABLE IF NOT EXISTS appointment_requests (
+      key_hash TEXT PRIMARY KEY, payload_hash TEXT NOT NULL,
+      appointment_id TEXT NOT NULL UNIQUE REFERENCES appointments(id) ON DELETE CASCADE);
+    CREATE TABLE IF NOT EXISTS appointment_notifications (
+      appointment_id TEXT PRIMARY KEY REFERENCES appointments(id) ON DELETE CASCADE);
+    CREATE TABLE IF NOT EXISTS appointment_notification_reads (
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      appointment_id TEXT NOT NULL REFERENCES appointment_notifications(appointment_id) ON DELETE CASCADE,
+      PRIMARY KEY(user_id,appointment_id));
     CREATE TABLE IF NOT EXISTS audit_events (
       id INTEGER PRIMARY KEY AUTOINCREMENT, actor_id TEXT, action TEXT NOT NULL,
       target_id TEXT NOT NULL, created_at INTEGER NOT NULL);

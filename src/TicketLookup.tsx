@@ -1,5 +1,5 @@
 import { t } from './i18n'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import PhoneInput from './PhoneInput'
 import TicketCard from './TicketCard'
@@ -18,6 +18,10 @@ export default function TicketLookup({ address }: { address: string }) {
   const [busy,setBusy] = useState(!!initial)
   const [cancelOpen,setCancelOpen] = useState(false)
   const [now,setNow] = useState(() => Date.now())
+  const feedbackResult = useRef<HTMLElement>(null)
+  useEffect(() => {
+    if (ticket) feedbackResult.current?.focus()
+  }, [ticket])
   useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now()), 30_000)
     return () => window.clearInterval(timer)
@@ -47,7 +51,10 @@ export default function TicketLookup({ address }: { address: string }) {
   function resetResult() { setTicket(null); setError(''); setCancelOpen(false) }
 
   return <div className="panel ticket-lookup">
-    <p className="hint">{t("Талондағы QR кодты сканерлеңіз немесе телефон нөмірі мен 6 таңбалы кодты енгізіңіз.")}</p>
+    <p className="hint">
+      {t('Талондағы QR кодты сканерлеңіз немесе телефон нөмірі мен 6 таңбалы кодты енгізіңіз.')}
+      {!ticket && <> {t('Қабылдау аяқталғаннан кейін осы бетте баға беріп, пікір қалдыра аласыз.')}</>}
+    </p>
     <form onSubmit={load}>
       <fieldset disabled={busy} className="ticket-lookup-fields">
         {legacy ? <label>{t("Бұрынғы талон ID")}<input required value={identifier} maxLength={36} onChange={event => {setIdentifier(event.target.value.trim());resetResult()}}/></label>
@@ -59,6 +66,18 @@ export default function TicketLookup({ address }: { address: string }) {
     </form>
     <button className="text-button no-print" disabled={busy} onClick={() => {setLegacy(!legacy);setIdentifier(legacy ? '+7' : '');setCode('');resetResult()}}>{legacy ? t('Телефон және қысқа кодпен тексеру') : t('Бұрынғы талонмен тексеру')}</button>
     {error && <p role="alert" className="alert">{t(error)}</p>}
-    {ticket && <><TicketCard ticket={ticket} address={address}/><FeedbackForm key={ticket.appointment.id} ticket={ticket} path={path} identifier={identifier} onSaved={setTicket}/>{ticket.appointment.status === 'scheduled' && new Date(`${ticket.appointment.date}T${ticket.appointment.time}:00+05:00`).getTime() > now && (cancelOpen ? <div className="notice"><p>{t("Жазылудан бас тартсаңыз, уақыт басқа азаматтарға ашылады.")}</p><div className="actions"><button className="danger" disabled={busy} onClick={() => load(undefined,true)}>{t("Бас тартуды растау")}</button><button className="outline" disabled={busy} onClick={() => setCancelOpen(false)}>{t("Артқа")}</button></div></div> : <button className="text-button" onClick={() => setCancelOpen(true)}>{t("Жазылудан бас тарту")}</button>)}</>}
+    {ticket && <>
+      <section className="no-print" aria-label={t('Қабылдауды бағалау')} ref={feedbackResult} tabIndex={-1}>
+        <FeedbackForm
+          key={ticket.appointment.id}
+          ticket={ticket}
+          path={path}
+          identifier={identifier}
+          onSaved={saved=>setTicket(current=>current?.appointment.id===saved.appointment.id?saved:current)}
+        />
+      </section>
+      <TicketCard ticket={ticket} address={address}/>
+      {ticket.appointment.status === 'scheduled' && new Date(`${ticket.appointment.date}T${ticket.appointment.time}:00+05:00`).getTime() > now && (cancelOpen ? <div className="notice"><p>{t("Жазылудан бас тартсаңыз, уақыт басқа азаматтарға ашылады.")}</p><div className="actions"><button className="danger" disabled={busy} onClick={() => load(undefined,true)}>{t("Бас тартуды растау")}</button><button className="outline" disabled={busy} onClick={() => setCancelOpen(false)}>{t("Артқа")}</button></div></div> : <button className="text-button" disabled={busy} onClick={() => setCancelOpen(true)}>{t("Жазылудан бас тарту")}</button>)}
+    </>}
   </div>
 }

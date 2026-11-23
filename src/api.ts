@@ -1,11 +1,13 @@
 const connectionMessage = 'Сервермен байланыс орнамады. Интернетті тексеріп, «Қайталау» батырмасын басыңыз.'
 const tunnelMessage = 'Сайттың уақытша сыртқы байланысы үзілді. Сәлден соң бетті жаңартыңыз. Сілтеме ашылмаса, жаңа сілтемені қолданыңыз.'
 
-class ApiError extends Error {
+export class ApiError extends Error {
   retryable: boolean
-  constructor(message: string, retryable = false) {
+  status?: number
+  constructor(message: string, retryable = false, status?: number) {
     super(message)
     this.retryable = retryable
+    this.status = status
   }
 }
 
@@ -22,11 +24,10 @@ async function readResponse(response: Response): Promise<unknown> {
   let result: unknown
   try { result = JSON.parse(text) }
   catch { throw new ApiError(connectionMessage, response.ok || retryable) }
-  if (!result || typeof result !== 'object' || Array.isArray(result)) throw new ApiError(connectionMessage, retryable)
+  if (!result || typeof result !== 'object' || Array.isArray(result)) throw new ApiError(connectionMessage, response.ok || retryable)
   if (!response.ok) {
-    if (response.status === 401) window.dispatchEvent(new Event('session-expired'))
-    const message = 'error' in result && typeof result.error === 'string' ? result.error : 'Сұрау орындалмады. Қайталап көріңіз.'
-    throw new ApiError(message, retryable)
+    if ('error' in result && typeof result.error === 'string') throw new ApiError(result.error, retryable, response.status)
+    throw new ApiError('Сұрау орындалмады. Қайталап көріңіз.', retryable)
   }
   return result
 }
@@ -51,6 +52,7 @@ export async function api<T>(path: string, data?: unknown, method = 'POST', sign
       if (signal?.aborted) throw signal.reason
       const failure = error instanceof ApiError ? error : new ApiError(controller.signal.aborted
         ? 'Сервер ұзақ жауап бермеді. Сәлден соң қайталап көріңіз.' : connectionMessage, true)
+      if (failure.status===401&&path!=='/api/auth/login') window.dispatchEvent(new Event('session-expired'))
       if (!failure.retryable || attempt === attempts - 1) throw failure
     } finally {
       clearTimeout(timeout)

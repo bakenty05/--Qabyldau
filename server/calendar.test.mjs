@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { addDays, isReceptionDate, monthDays } from '../src/reception-calendar.ts'
+import { addDays, isReceptionDate, monthDays, receptionToday } from '../src/reception-calendar.ts'
 
 test('calendar disables Saturday and Sunday even if present in department settings',()=>{
   const all=[0,1,2,3,4,5,6]
@@ -22,4 +22,6 @@ test('calendar aligns weekdays Monday first and handles year and leap day bounda
   assert.equal(days[6],'2026-11-01');assert.equal(days.at(-1),'2026-11-30')
   assert.equal(addDays('2026-12-31',1),'2027-01-01')
   assert.equal(addDays('2028-02-28',1),'2028-02-29')
+  assert.equal(receptionToday(new Date('2026-12-31T18:59:00Z')),'2026-12-31')
+  assert.equal(receptionToday(new Date('2026-12-31T19:00:00Z')),'2027-01-01')
 })

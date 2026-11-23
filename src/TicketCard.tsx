@@ -17,7 +17,7 @@ function ReceiptIcon({ name }: { name: 'check' | 'download' | 'print' | 'calenda
   </svg>
 }
 
-export default function TicketCard({ ticket, address }: { ticket: ReceiptTicket; address: string }) {
+export default function TicketCard({ ticket, address, headingId }: { ticket: ReceiptTicket; address: string; headingId?: string }) {
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
   const a = ticket.appointment
@@ -36,7 +36,7 @@ export default function TicketCard({ ticket, address }: { ticket: ReceiptTicket;
       <div className="receipt-header">
         <div className="receipt-brand"><span className="receipt-brand-mark" aria-hidden="true">E</span><span>{t("Е-Qabyldau")}<small>{t("Электронды қабылдау")}</small></span></div>
         <p className="receipt-kicker">{t("СІЗДІҢ ҚАБЫЛДАУ ТАЛОНЫҢЫЗ")}</p>
-        <h2 id="booking-title">{a.number}</h2>
+        <h2 id={headingId} tabIndex={headingId?-1:undefined}>{a.number}</h2>
         <span className={`receipt-status ${a.status}`}><span aria-hidden="true" />{t(statuses[a.status] || a.status)}</span>
       </div>
       <div className="receipt-body">

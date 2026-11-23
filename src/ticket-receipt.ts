@@ -19,6 +19,13 @@ export type ReceiptTicket = {
   feedbackEligible?: boolean
 }
 
+export type Appointment = ReceiptTicket['appointment'] & {
+  departmentId: string
+  issue: string
+  note: string
+  createdAt: number
+}
+
 export const statuses: Record<string, string> = {
   scheduled: 'Жазылды', completed: 'Қабылданды', cancelled: 'Бас тартылды', no_show: 'Келмеді',
 }

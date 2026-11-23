@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { api, errorMessage } from './api'
 import { t, locale } from './i18n'
-import { addDays } from './reception-calendar'
+import { addDays, receptionToday as today } from './reception-calendar'
 import './statistics.css'
 
 type Metrics = { total:number; scheduled:number; completed:number; cancelled:number; noShow:number; feedbackCount:number; averageRating:number|null }
@@ -11,7 +11,6 @@ type StatisticsData = {
   departments:(Metrics&{id:string;name:string})[]
   feedback:{appointmentId:string;sequence:number;departmentName:string;rating:number;comment:string;createdAt:number}[]
 }
-function today() { return new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Qyzylorda',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date()) }
 
 export default function Statistics({departments}:{departments:{id:string;name:string}[]}) {
   const [filter,setFilter]=useState(()=>({from:addDays(today(),-29),to:today(),departmentId:''}))

@@ -1,6 +1,12 @@
 import { getLanguage } from './i18n.ts'
 const monthNames = ['қаңтар', 'ақпан', 'наурыз', 'сәуір', 'мамыр', 'маусым', 'шілде', 'тамыз', 'қыркүйек', 'қазан', 'қараша', 'желтоқсан']
+const receptionDate = new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Qyzylorda',year:'numeric',month:'2-digit',day:'2-digit'})
 export type ReceptionException = {date:string;closed:boolean;periods:{start:string;end:string}[];slotMinutes:number|null}
+
+export function receptionToday(now = new Date()): string {
+  const parts = Object.fromEntries(receptionDate.formatToParts(now).map(part=>[part.type,part.value]))
+  return `${parts.year}-${parts.month}-${parts.day}`
+}
 
 export function formatReceptionMonth(month: string): string {
   return `${month.slice(0, 4)}.${month.slice(5, 7)}`

@@ -5,8 +5,9 @@ import PhoneInput from './PhoneInput'
 import TicketCard from './TicketCard'
 import TicketLookup from './TicketLookup'
 import { statuses } from './ticket-receipt'
-import { addDays, formatReceptionDate, isReceptionDate } from './reception-calendar'
-import { api, errorMessage } from './api'
+import type { Appointment } from './ticket-receipt'
+import { addDays, formatReceptionDate, isReceptionDate, receptionToday as today } from './reception-calendar'
+import { api, ApiError, errorMessage } from './api'
 import bookingIllustration from './assets/booking-calendar.webp'
 import Statistics from './Statistics'
 import SpecialDays from './SpecialDays'
@@ -18,16 +19,15 @@ import Security, { RecoveryRequest, PasswordReset } from './Security'
 import Operations from './Operations'
 import PrivacyEditor, { PrivacyPage, type Policy } from './Privacy'
 import StaffSidebar from './StaffSidebar'
+import StaffNotifications from './StaffNotifications'
 
 type Department = { id: string; name: string; description: string; active: boolean; weekdays: number[]; startTime: string; endTime: string; breakStart: string; breakEnd: string; slotMinutes: number }
 type User = { id: string; fullName: string; username: string; role: 'admin' | 'staff'; status: string; departmentIds: string[] }
-type Appointment = { id: string; number: string; departmentId: string; departmentName: string; fullName: string; phone: string; issue: string; date: string; time: string; status: string; note: string; createdAt: number }
 type Ticket = { appointment: Appointment; accessToken: string }
 type Settings = { organization: string; address: string; phone: string; privacyText: string; privacyTextRu?:string; privacyVersion?:string; privacyApproved?:boolean }
 const emptySettings: Settings = { organization: '', address: '', phone: '', privacyText: '' }
 const weekdays = ['Жс','Дс','Сс','Ср','Бс','Жм','Сб']
 const dateLabel = formatReceptionDate
-function today() { const p = Object.fromEntries(new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Qyzylorda',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(new Date()).map(x=>[x.type,x.value]));return `${p.year}-${p.month}-${p.day}` }
 function download(name: string, content: string, type: string) {
   const url=URL.createObjectURL(new Blob([content],{type}));const a=document.createElement('a');a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000)
 }
@@ -40,20 +40,32 @@ export default function App() {
   useLanguage()
   const [route,setPage]=useState(()=>window.location.hash.slice(1)||'home')
   const [ticketVisit,setTicketVisit]=useState(0)
-  const page = route.split('?')[0]
+  const page = route === 'feedback' ? 'ticket' : route.split('?')[0]
+  const showHome=!['staff','how-to','privacy','contact','ticket'].includes(page)
   const [user,setUser]=useState<User|null>(null),[authOpen,setAuthOpen]=useState(()=>window.location.hash.startsWith('#setup='))
   const [departments,setDepartments]=useState<Department[]>([]),[settings,setSettings]=useState<Settings>(emptySettings),[error,setError]=useState(''),[loading,setLoading]=useState(true)
   const [bootstrapToken,setBootstrapToken]=useState(()=>window.location.hash.startsWith('#setup=')?window.location.hash.slice(7):'')
   const [resetToken,setResetToken]=useState(()=>window.location.hash.startsWith('#reset=')?window.location.hash.slice(7):'')
   const [authNotice,setAuthNotice]=useState('')
+  const sessionVersion=useRef(0)
+  const updateSession=useCallback((value:User|null)=>{sessionVersion.current++;setUser(value)},[])
   const loadPublic=useCallback(async(signal?:AbortSignal)=>{
-    const [d,s,u]=await Promise.all([api<{departments:Department[]}>('/api/departments',undefined,'GET',signal),api<{settings:Settings}>('/api/settings',undefined,'GET',signal),api<{user:User|null}>('/api/auth/session',undefined,'GET',signal)])
+    const [d,s]=await Promise.all([api<{departments:Department[]}>('/api/departments',undefined,'GET',signal),api<{settings:Settings}>('/api/settings',undefined,'GET',signal)])
     if(signal?.aborted)return
-    setDepartments(d.departments);setSettings({...emptySettings,...s.settings});setUser(u.user)
+    setDepartments(d.departments);setSettings({...emptySettings,...s.settings})
   },[])
+  const loadSession=useCallback(async(signal?:AbortSignal)=>{
+    const version=sessionVersion.current
+    const result=await api<{user:User|null}>('/api/auth/session',undefined,'GET',signal)
+    if(!signal?.aborted&&version===sessionVersion.current)updateSession(result.user)
+  },[updateSession])
+  const loadPage=useCallback(async(signal?:AbortSignal)=>{
+    const results=await Promise.allSettled([loadPublic(signal),loadSession(signal)])
+    for(const result of results)if(result.status==='rejected')throw result.reason
+  },[loadPublic,loadSession])
   useEffect(()=>{
     const controller=new AbortController()
-    Promise.resolve().then(()=>loadPublic(controller.signal)).catch(e=>{if(!controller.signal.aborted)setError(errorMessage(e))}).finally(()=>{if(!controller.signal.aborted)setLoading(false)})
+    Promise.resolve().then(()=>loadPage(controller.signal)).catch(e=>{if(!controller.signal.aborted)setError(errorMessage(e))}).finally(()=>{if(!controller.signal.aborted)setLoading(false)})
     function change(){
       const route=window.location.hash.slice(1)
       if(route.split('?')[0]==='ticket')setTicketVisit(value=>value+1)
@@ -65,74 +77,181 @@ export default function App() {
       }else setPage(route||'home')
       window.scrollTo(0,0)
     }
-    function expired(){setUser(null)}
+    function expired(){updateSession(null)}
     window.addEventListener('hashchange',change);window.addEventListener('session-expired',expired)
     if(window.location.hash.startsWith('#setup=')||window.location.hash.startsWith('#reset=')) window.history.replaceState(null,'','#home')
     return()=>{controller.abort();window.removeEventListener('hashchange',change);window.removeEventListener('session-expired',expired)}
-  },[loadPublic])
+  },[loadPage,updateSession])
   useEffect(()=>{
     if(page==='booking'){
       document.getElementById('booking')?.scrollIntoView({block:'start',behavior:'instant'})
       document.getElementById('department')?.focus({preventScroll:true})
     }
   },[page,loading])
-  async function logout(){try{await api('/api/auth/logout',{});setUser(null);window.location.hash='home'}catch(e){setError(errorMessage(e))}}
-  async function retryPublic(){setLoading(true);setError('');try{await loadPublic()}catch(e){setError(errorMessage(e))}finally{setLoading(false)}}
+  async function logout(){try{await api('/api/auth/logout',{});updateSession(null);window.location.hash='home'}catch(e){setError(errorMessage(e))}}
+  async function retryPublic(){setLoading(true);setError('');try{await loadPage()}catch(e){setError(errorMessage(e))}finally{setLoading(false)}}
   return <>
     <a className="skip-link" href="#main" onClick={event=>{event.preventDefault();document.getElementById('main')?.focus();document.getElementById('main')?.scrollIntoView()}}>{t("Негізгі мазмұнға өту")}</a>
-    <header><div className="container header"><a href="#home" className="brand"><Icon name="building"/>{t("Е-Qabyldau")}</a><nav aria-label={t("Негізгі мәзір")}><a href="#home" aria-current={page==='home'?'page':undefined}>{t("Басты бет")}</a><a href="#booking" aria-current={page==='booking'?'page':undefined}>{t("Онлайн өтінім")}</a><a href="#how-to" aria-current={page==='how-to'?'page':undefined}>{t("Қалай жазыламын?")}</a><a href="#ticket" aria-current={page==='ticket'?'page':undefined}>{t("Талоным")}</a><a href="#contact" aria-current={page==='contact'?'page':undefined}>{t("Байланыс")}</a></nav><div className="header-actions"><LanguageSwitch/><button className="outline" onClick={()=>user?window.location.hash='staff':setAuthOpen(true)}>{user?t('Кабинет'):t('Кіру')}</button></div></div></header>
+    <header><div className="container header"><a href="#home" className="brand"><Icon name="building"/>{t("Е-Qabyldau")}</a>
+      <nav aria-label={t("Негізгі мәзір")}>
+        <a href="#home" aria-current={page==='home'?'page':undefined}>{t("Басты бет")}</a>
+        <a href="#booking" aria-current={page==='booking'?'page':undefined}>{t("Онлайн өтінім")}</a>
+        <a href="#how-to" aria-current={page==='how-to'?'page':undefined}>{t("Қалай жазыламын?")}</a>
+        <a href="#ticket" aria-current={page==='ticket'?'page':undefined}>{t("Талоным")}</a>
+        <a href="#contact" aria-current={page==='contact'?'page':undefined}>{t("Байланыс")}</a>
+      </nav>
+      <div className="header-actions"><LanguageSwitch/><button className="outline" onClick={()=>user?window.location.hash='staff':setAuthOpen(true)}>{user?t('Кабинет'):t('Кіру')}</button></div>
+    </div></header>
     {error&&<div role="alert" className="container alert">{t(error)}<button disabled={loading} onClick={retryPublic}>{t("Қайталау")}</button></div>}
     <main id="main" tabIndex={-1}>
-      {page==='staff'?user?<Staff user={user} settings={settings} onSettings={s=>{setSettings(s);loadPublic().catch(e=>setError(errorMessage(e)))}} onLogout={logout} onPublicChanged={loadPublic} onPasswordChanged={()=>{setUser(null);setAuthNotice('Құпиясөз сақталды. Барлық құрылғыдағы сессиялар жабылды. Қайта кіріңіз.');setAuthOpen(true);window.location.hash='home'}}/>:<section className="container interior"><h1>{t("Қызметкер кабинеті")}</h1><p>{t("Кабинетке кіру үшін әкімші растаған аккаунт қажет.")}</p><button className="primary" onClick={()=>setAuthOpen(true)}>{t("Кіру / Тіркелу")}</button></section>
-      :page==='how-to'?<section className="container interior narrow"><span className="eyebrow">{t("ҚАДАМДЫҚ НҰСҚАУЛЫҚ")}</span><h1>{t("Қабылдауға қалай жазыламын?")}</h1>{[[t('Бөлімді таңдаңыз'),t('Мәселеңізге жауапты бөлімді таңдап, аты-жөніңіз бен телефон нөміріңізді жазыңыз.')],[t('Күн мен уақытты белгілеңіз'),t('Кестедегі бос уақыттардың бірін таңдаңыз. Уақыттар Қызылорда уақытымен (UTC+5) көрсетіледі.')],[t('Мәліметтерді растаңыз'),t('Деректерді өңдеу шарттарымен танысып, жазылуды растаңыз.')],[t('Талонды сақтаңыз'),t('QR коды бар талонды жүктеп алыңыз. «Талоным» бөлімінде телефон нөмірі мен 6 таңбалы код арқылы тексеріңіз немесе QR кодты сканерлеңіз.')]].map(([title,description],i)=><article className="guide" key={title}><span>{String(i+1).padStart(2,'0')}</span><div><h2>{title}</h2><p>{description}</p></div></article>)}<p className="notice">{t("Қабылдауға 10 минут бұрын келіңіз. Талон мен кодты басқа адамға бермеңіз.")}</p><a href="#home" className="primary">{t("Қабылдауға жазылу →")}</a></section>
-      :page==='privacy'?<PrivacyPage/>:page==='contact'?<section className="container interior narrow"><span className="eyebrow">{t("БАЙЛАНЫС")}</span><h1>{settings.organization||t('Әкімдікпен байланыс')}</h1><div className="panel"><h2>{t("Қабылдау орны")}</h2><p>{settings.address||t('Қабылдау мекенжайын ұйымнан нақтылаңыз.')}</p>{settings.phone&&<p>{t("Телефон: ")}{settings.phone}</p>}</div><h2>{t("Дербес деректерді өңдеу")}</h2><a className="inline-link" href="#privacy">{t("Дербес деректерді өңдеу шарттары")}</a><p className="preserve">{(settings.privacyText&&t(settings.privacyText))||t('Аты-жөніңіз, телефон нөміріңіз және мәселеңіз қабылдауға жазылуды ұйымдастыру үшін сақталады. Жазбаны тиісті бөлімнің рұқсаты бар қызметкерлері өңдейді.')}</p></section>
-      :page==='ticket'?<section className="container interior narrow"><span className="eyebrow">{t("ЖАЗЫЛУДЫ БАСҚАРУ")}</span><h1>{t("Талоным")}</h1><TicketLookup key={route+':'+ticketVisit} address={settings.address}/></section>
-      :<section className="home"><div className="container"><div className="home-grid"><div className="hero"><span className="eyebrow">{settings.organization||t('ЭЛЕКТРОНДЫ ҚАБЫЛДАУ')}</span><h1>{t("Әкімдік қабылдауына")}<br/>{t("онлайн жазылыңыз")}</h1><p>{t("Қажетті бөлімді, өзіңізге ыңғайлы күн мен уақытты таңдаңыз.")}</p><a href="#booking" className="primary hero-button">{t("Қабылдауға жазылу ")}<span>→</span></a><div className="benefits"><span><Icon name="calendar"/>{t("Ыңғайлы күн")}</span><span><Icon name="clock"/>{t("Кезексіз жазылу")}</span></div><img src={bookingIllustration} width="512" height="512" decoding="async" fetchPriority="high" alt={t("Қабылдау күнтізбесі мен талон")}/></div><Booking departments={departments} settings={settings} loading={loading}/></div><ol className="steps"><li><span>01</span><div><h3>{t("Өтінімді толтырыңыз")}</h3><p>{t("Бөлімді және мәселені көрсетіңіз")}</p></div></li><li><span>02</span><div><h3>{t("Уақытты таңдаңыз")}</h3><p>{t("Бөлімнің бос кестесінен")}</p></div></li><li><span>03</span><div><h3>{t("Талон алыңыз")}</h3><p>{t("Сақтап, қабылдауға келіңіз")}</p></div></li></ol></div></section>}
+      {page==='staff'?user?<Staff key={user.id} user={user} settings={settings} onSettings={setSettings} onLogout={logout} onPublicChanged={loadPublic} onPasswordChanged={()=>{updateSession(null);setAuthNotice('Құпиясөз сақталды. Барлық құрылғыдағы сессиялар жабылды. Қайта кіріңіз.');setAuthOpen(true);window.location.hash='home'}}/>:<section className="container interior"><h1>{t("Қызметкер кабинеті")}</h1><p>{t("Кабинетке кіру үшін әкімші растаған аккаунт қажет.")}</p><button className="primary" onClick={()=>setAuthOpen(true)}>{t("Кіру / Тіркелу")}</button></section>
+      :page==='how-to'?<section className="container interior narrow"><span className="eyebrow">{t("ҚАДАМДЫҚ НҰСҚАУЛЫҚ")}</span><h1>{t("Қабылдауға қалай жазыламын?")}</h1>{[[t('Бөлімді таңдаңыз'),t('Мәселеңізге жауапты бөлімді таңдап, аты-жөніңіз бен телефон нөміріңізді жазыңыз.')],[t('Күн мен уақытты белгілеңіз'),t('Кестедегі бос уақыттардың бірін таңдаңыз. Уақыттар Қызылорда уақытымен (UTC+5) көрсетіледі.')],[t('Мәліметтерді растаңыз'),t('Деректерді өңдеу шарттарымен танысып, жазылуды растаңыз.')],[t('Талонды сақтаңыз'),t('QR коды бар талонды жүктеп алыңыз. «Талоным» бөлімінде телефон нөмірі мен 6 таңбалы код арқылы тексеріңіз немесе QR кодты сканерлеңіз.')]].map(([title,description],i)=><article className="guide" key={title}><span>{String(i+1).padStart(2,'0')}</span><div><h2>{title}</h2><p>{description}</p></div></article>)}<p className="notice">{t("Қабылдауға 10 минут бұрын келіңіз. Талон мен кодты басқа адамға бермеңіз.")}</p><a href="#booking" className="primary">{t("Қабылдауға жазылу →")}</a></section>
+      :page==='privacy'?<PrivacyPage/>:page==='contact'?<Contact settings={settings}/>
+      :page==='ticket'?<section className="container interior narrow">
+        <span className="eyebrow">{t("ЖАЗЫЛУДЫ БАСҚАРУ")}</span>
+        <h1>{t("Талоным")}</h1>
+        <TicketLookup key={route+':'+ticketVisit} address={settings.address}/>
+      </section>
+      :null}
+      <section className="home" hidden={!showHome}><div className="container"><div className="home-grid"><div className="hero"><span className="eyebrow">{settings.organization||t('ЭЛЕКТРОНДЫ ҚАБЫЛДАУ')}</span><h1>{t("Әкімдік қабылдауына")}<br/>{t("онлайн жазылыңыз")}</h1><p>{t("Қажетті бөлімді, өзіңізге ыңғайлы күн мен уақытты таңдаңыз.")}</p><a href="#booking" className="primary hero-button">{t("Қабылдауға жазылу ")}<span>→</span></a><div className="benefits"><span><Icon name="calendar"/>{t("Ыңғайлы күн")}</span><span><Icon name="clock"/>{t("Кезексіз жазылу")}</span></div><img src={bookingIllustration} width="512" height="512" decoding="async" fetchPriority="high" alt={t("Қабылдау күнтізбесі мен талон")}/></div><Booking departments={departments} settings={settings} loading={loading} visible={showHome}/></div><ol className="steps"><li><span>01</span><div><h3>{t("Өтінімді толтырыңыз")}</h3><p>{t("Бөлімді және мәселені көрсетіңіз")}</p></div></li><li><span>02</span><div><h3>{t("Уақытты таңдаңыз")}</h3><p>{t("Бөлімнің бос кестесінен")}</p></div></li><li><span>03</span><div><h3>{t("Талон алыңыз")}</h3><p>{t("Сақтап, қабылдауға келіңіз")}</p></div></li></ol></div></section>
     </main><footer className="container"><a href="#home" className="brand">{t("Е-Qabyldau")}</a><p>{t("Әкімдік қабылдауына онлайн жазылу")}</p><a href="#contact">{t("Байланыс және деректерді өңдеу")}</a></footer>
-    {resetToken&&<Modal label="reset-title" onClose={()=>setResetToken('')}><PasswordReset token={resetToken} onDone={()=>{setResetToken('');setUser(null);setAuthOpen(true);setAuthNotice('')}}/></Modal>}
-    {authOpen&&!resetToken&&<Auth notice={authNotice} bootstrapToken={bootstrapToken} onRegistered={()=>setBootstrapToken('')} onClose={()=>setAuthOpen(false)} onLogin={u=>{setUser(u);setAuthOpen(false);window.location.hash='staff'}}/>}
+    {resetToken&&<Modal label="reset-title" onClose={()=>setResetToken('')}><PasswordReset token={resetToken} onDone={()=>{setResetToken('');updateSession(null);setAuthOpen(true);setAuthNotice('')}}/></Modal>}
+    {authOpen&&!resetToken&&<Auth notice={authNotice} bootstrapToken={bootstrapToken} onRegistered={()=>setBootstrapToken('')} onClose={()=>setAuthOpen(false)} onLogin={u=>{updateSession(u);setAuthNotice('');setAuthOpen(false);window.location.hash='staff'}}/>}
   </>
 }
 
-function Booking({departments,settings,loading}:{departments:Department[];settings:Settings;loading:boolean}) {
-  const [form,setForm]=useState({departmentId:'',fullName:'',phone:'+7',issue:'',date:'',time:'',consent:false})
-  const [slots,setSlots]=useState<string[]>([]),[slotLoading,setSlotLoading]=useState(false),[error,setError]=useState(''),[busy,setBusy]=useState(false),[review,setReview]=useState(false),[ticket,setTicket]=useState<Ticket|null>(null)
-  const [slotError,setSlotError]=useState(''),[slotRetry,setSlotRetry]=useState(0)
-  const [bookingPolicy,setBookingPolicy]=useState<Policy|null>(null)
-  const selectedDepartment=departments.find(d=>d.id===form.departmentId)
-  const schedule=useScheduleExceptions(form.departmentId,today())
-  const selectedDateException=schedule.exceptions.find(item=>item.date===form.date)
+function Contact({settings}:{settings:Settings}) {
+  const [policy,setPolicy]=useState<Policy|null>(null)
   useEffect(()=>{
-    if(!form.departmentId||!form.date||!schedule.ready)return
     const controller=new AbortController()
-    api<{slots:string[]}>(`/api/availability?departmentId=${encodeURIComponent(form.departmentId)}&date=${form.date}`,undefined,'GET',controller.signal).then(r=>{if(!controller.signal.aborted){setSlots(r.slots);setForm(current=>!current.time||r.slots.includes(current.time)?current:{...current,time:''});setSlotError('');setSlotLoading(false)}}).catch(e=>{if(!controller.signal.aborted){setSlotError(errorMessage(e));setSlotLoading(false)}})
+    api<{policy:Policy}>('/api/privacy',undefined,'GET',controller.signal)
+      .then(result=>{if(!controller.signal.aborted)setPolicy(result.policy)})
+      .catch(()=>{/* Use the public settings already loaded by the application. */})
     return()=>controller.abort()
-  },[form.departmentId,form.date,slotRetry,schedule.ready,schedule.exceptions])
-  function field(key:string,value:string|boolean){setError('');setForm(f=>({...f,[key]:value,...(key==='departmentId'?{date:'',time:''}:key==='date'?{time:''}:{})}));if(key==='date'||key==='departmentId'){setSlotError('');setSlots([]);setSlotLoading(key==='date'&&!!value&&!!form.departmentId)}}
-  function validate(e:FormEvent){e.preventDefault();if(form.fullName.trim().length<3||form.fullName.trim().split(/\s+/).length<2){setError(t('Атыңыз бен тегіңізді толық енгізіңіз.'));return}if(!/^\+7\d{10}$/.test(form.phone.replace(/[\s()-]/g,''))){setError(t('Телефон нөмірі: +7 және 10 сан.'));return}if(form.issue.trim().length<10){setError(t('Мәселені кемінде 10 таңбамен сипаттаңыз. Бос орындар есептелмейді.'));return}if(!selectedDepartment||!isReceptionDate(form.date,today(),addDays(today(),90),selectedDepartment.weekdays,schedule.exceptions)){setError(t('Қабылдауға қолжетімді күнді таңдаңыз.'));return}if(!slots.includes(form.time)){setError(t('Бос уақытты таңдаңыз.'));return}setReview(true)}
+  },[])
+  const textRu=policy?.textRu??settings.privacyTextRu
+  const text=getLanguage()==='ru'&&textRu?textRu:t(policy?.text??settings.privacyText)
+  return <section className="container interior narrow contact-page">
+    <span className="eyebrow">{t('БАЙЛАНЫС')}</span>
+    <h1>{settings.organization||t('Әкімдікпен байланыс')}</h1>
+    <div className="panel">
+      <h2>{t('Қабылдау орны')}</h2>
+      <p>{settings.address||t('Қабылдау мекенжайын ұйымнан нақтылаңыз.')}</p>
+      {settings.phone&&<p>{t('Телефон: ')}{settings.phone}</p>}
+    </div>
+    <h2>{t('Дербес деректерді өңдеу')}</h2>
+    <a className="inline-link" href="#privacy">{t('Дербес деректерді өңдеу шарттары')}</a>
+    <p className="preserve">{text||t('Аты-жөніңіз, телефон нөміріңіз және мәселеңіз қабылдауға жазылуды ұйымдастыру үшін сақталады. Жазбаны тиісті бөлімнің рұқсаты бар қызметкерлері өңдейді.')}</p>
+  </section>
+}
+
+function Booking({departments,settings,loading,visible}:{departments:Department[];settings:Settings;loading:boolean;visible:boolean}) {
+  const [form,setForm]=useState({departmentId:'',fullName:'',phone:'+7',issue:'',date:'',time:''})
+  const [error,setError]=useState(''),[busy,setBusy]=useState(false),[review,setReview]=useState(false),[ticket,setTicket]=useState<Ticket|null>(null)
+  const [availability,setAvailability]=useState<{key:string;slots:string[];error:string}|null>(null)
+  const [slotRetry,setSlotRetry]=useState(0)
+  const [bookingPolicy,setBookingPolicy]=useState<Policy|null>(null)
+  const [acceptedPolicy,setAcceptedPolicy]=useState<{version:string;language:ReturnType<typeof getLanguage>}|null>(null)
+  const [retryConfirmation,setRetryConfirmation]=useState(false)
+  const [slotConflict,setSlotConflict]=useState(false)
+  const conflictNotice=useRef<HTMLParagraphElement>(null)
+  const submitting=useRef(false)
+  const submission=useRef<(typeof form & {requestKey:string;consent:true;consentVersion:string;consentLanguage:ReturnType<typeof getLanguage>})|null>(null)
+  const selectedDepartment=departments.find(d=>d.id===form.departmentId)
+  const minDate=today()
+  const schedule=useScheduleExceptions(selectedDepartment?.id||'',minDate)
+  const selectedDateException=schedule.exceptions.find(item=>item.date===form.date)
+  const dateAllowed=!!selectedDepartment&&isReceptionDate(form.date,minDate,addDays(minDate,90),selectedDepartment.weekdays,schedule.exceptions)
+  const canLoadSlots=visible&&schedule.ready&&dateAllowed&&!ticket
+  const slotKey=JSON.stringify([form.departmentId,form.date,schedule.requestKey,slotRetry])
+  const currentAvailability=canLoadSlots&&availability?.key===slotKey?availability:null
+  const slots=currentAvailability?.slots||[]
+  const slotError=currentAvailability?.error||''
+  const slotLoading=canLoadSlots&&!currentAvailability
+  const noAvailableTimes=!!form.date&&schedule.ready&&!slotLoading&&!slotError&&!slots.length
+  const timeUnavailable=!slots.length
+  const policyVersion=bookingPolicy?.version||settings.privacyVersion
+  useEffect(()=>{
+    if(!canLoadSlots)return
+    const controller=new AbortController()
+    const query=new URLSearchParams({departmentId:form.departmentId,date:form.date})
+    api<{slots:string[]}>(`/api/availability?${query}`,undefined,'GET',controller.signal)
+      .then(({slots})=>{
+        if(controller.signal.aborted)return
+        setAvailability({key:slotKey,slots,error:''})
+        setForm(current=>!current.time||slots.includes(current.time)?current:{...current,time:''})
+      })
+      .catch(e=>{if(!controller.signal.aborted)setAvailability({key:slotKey,slots:[],error:errorMessage(e)})})
+    return()=>controller.abort()
+  },[form.departmentId,form.date,slotKey,canLoadSlots])
+  useEffect(()=>{if(slotConflict&&visible)conflictNotice.current?.focus()},[slotConflict,visible])
+  useEffect(()=>{
+    if(visible&&(review||ticket))document.getElementById('booking-title')?.focus()
+  },[visible,review,ticket])
+  function field(key:keyof typeof form,value:string){
+    setError('')
+    setForm(f=>({...f,[key]:value,...(key==='departmentId'?{date:'',time:''}:key==='date'?{time:''}:{})}))
+    if(key==='departmentId'||key==='date'||key==='time')setSlotConflict(false)
+    if(key==='date'||key==='departmentId')refreshSlots()
+    if(key==='departmentId')schedule.refresh()
+  }
+  function acceptPolicy(checked:boolean){
+    setError('')
+    setAcceptedPolicy(checked&&policyVersion?{version:policyVersion,language:getLanguage()}:null)
+  }
+  function refreshSlots(){setSlotRetry(n=>n+1)}
+  function validate(e:FormEvent){e.preventDefault();if(form.fullName.trim().length<3||form.fullName.trim().split(/\s+/).length<2){setError(t('Атыңыз бен тегіңізді толық енгізіңіз.'));return}if(!/^\+7\d{10}$/.test(form.phone.replace(/[\s()-]/g,''))){setError(t('Телефон нөмірі: +7 және 10 сан.'));return}if(form.issue.trim().length<10){setError(t('Мәселені кемінде 10 таңбамен сипаттаңыз. Бос орындар есептелмейді.'));return}if(!dateAllowed){setError(t('Қабылдауға қолжетімді күнді таңдаңыз.'));return}if(!slots.includes(form.time)){setError(t('Бос уақытты таңдаңыз.'));return}if(!acceptedPolicy)return;setReview(true)}
   async function confirm(){
+    if(submitting.current||!acceptedPolicy)return
+    submitting.current=true
     setBusy(true);setError('')
     try {
-      const latest=await api<{policy:Policy}>('/api/privacy')
-      if(settings.privacyVersion&&latest.policy.version!==(bookingPolicy?.version||settings.privacyVersion)){
-        setBookingPolicy(latest.policy);setForm(current=>({...current,consent:false}));setReview(false)
-        setError('Деректерді өңдеу шарттары жаңарды. Шарттарды қайта оқып, келісімді растаңыз.');return
+      submission.current ??= {
+        ...form,
+        requestKey:Array.from(crypto.getRandomValues(new Uint8Array(32)),byte=>byte.toString(16).padStart(2,'0')).join(''),
+        consent:true,
+        consentVersion:acceptedPolicy.version,
+        consentLanguage:acceptedPolicy.language,
+        fullName:form.fullName.trim(),
+        issue:form.issue.trim(),
+        phone:form.phone.replace(/[\s()-]/g,''),
       }
-      const result=await api<Ticket>('/api/appointments',{...form,consentVersion:bookingPolicy?.version||settings.privacyVersion,consentLanguage:getLanguage(),fullName:form.fullName.trim(),issue:form.issue.trim(),phone:form.phone.replace(/[\s()-]/g,'')})
+      const result=await api<Ticket>('/api/appointments',submission.current)
+      if(!result.appointment?.id||typeof result.accessToken!=='string'||!/^\d{6}$/.test(result.accessToken)) throw new Error('Талонды алу мүмкін болмады.')
+      submission.current=null
+      setRetryConfirmation(false)
       setTicket(result)
     }catch(error){
       const message=errorMessage(error)
-      setError(message);setReview(false)
-      if(message==='Деректерді өңдеу шарттары жаңарды. Шарттарды қайта оқып, келісімді растаңыз.'){
-        setForm(current=>({...current,consent:false}))
-        try{const latest=await api<{policy:Policy}>('/api/privacy');setBookingPolicy(latest.policy)}catch{/* Retry still checks the current version. */}
-      }else if(form.departmentId&&form.date){
-        try{const result=await api<{slots:string[]}>(`/api/availability?departmentId=${form.departmentId}&date=${form.date}`);setSlots(result.slots);setForm(current=>({...current,time:''}))}catch{/* Main error remains visible. */}
+      if(!(error instanceof ApiError)||!error.status||error.retryable||error.status===429||error.status>=500){
+        setError(message)
+        setRetryConfirmation(true)
+        return
       }
-    }finally{setBusy(false)}
+      submission.current=null
+      setRetryConfirmation(false)
+      setReview(false)
+      if(error.status===409&&(message==='Таңдалған уақыт бос емес. Басқа уақытты таңдаңыз.'||message==='Бұл уақыт бос емес. Басқа уақытты таңдаңыз.')){
+        setSlotConflict(true)
+        setForm(current=>({...current,time:''}))
+        refreshSlots()
+        return
+      }
+      setError(message)
+      if(error.status===409&&message==='Деректерді өңдеу шарттары жаңарды. Шарттарды қайта оқып, келісімді растаңыз.'){
+        setAcceptedPolicy(null)
+        try{const latest=await api<{policy:Policy}>('/api/privacy');setBookingPolicy(latest.policy)}catch{/* The server will reject stale consent again. */}
+      }
+    }finally{submitting.current=false;setBusy(false)}
   }
+  if(!visible)return null
   return <section className="booking panel" id="booking" aria-labelledby="booking-title">
-    {ticket?<><TicketCard ticket={ticket} address={settings.address}/><button className="text-button" onClick={()=>{setTicket(null);setReview(false);setForm({...form,fullName:'',phone:'+7',issue:'',date:'',time:'',consent:false})}}>{t("Жаңа жазылу")}</button></>:<><span className="eyebrow">{review?t('РАСТАУ АЛДЫНДА'):t('ҚАБЫЛДАУҒА ЖАЗЫЛУ')}</span><h2 id="booking-title">{review?t('Мәліметтерді тексеріңіз'):t('Онлайн өтінім')}</h2><p className="hint">{t("Өтінімді тіркелмей және аккаунтқа кірмей толтыра аласыз.")}</p>{loading&&<p role="status">{t("Кесте жүктелуде…")}</p>}{!loading&&!departments.length&&<p className="notice">{t("Қазіргі уақытта бөлімдердің қабылдау кестесі жабық.")}</p>}{review?<><dl className="details">{[[t('Бөлім'),t(departments.find(d=>d.id===form.departmentId)?.name||'')],[t('Аты-жөні'),form.fullName],[t('Телефон'),form.phone],[t('Күні'),dateLabel(form.date)],[t('Уақыты'),form.time+' · UTC+5'],[t('Мәселе'),form.issue]].map(([k,v])=><div key={k}><dt>{k}</dt><dd>{v}</dd></div>)}</dl><button className="primary wide" disabled={busy} onClick={confirm}>{busy?t('Сақталуда…'):t('Растау және талон алу')}</button><button disabled={busy} className="text-button" onClick={()=>setReview(false)}>{t("Мәліметтерді өзгерту")}</button></>:<form onSubmit={validate}>
+    {ticket?<><TicketCard ticket={ticket} address={settings.address} headingId="booking-title"/><button className="text-button" onClick={()=>{setTicket(null);setReview(false);setAcceptedPolicy(null);setForm({...form,fullName:'',phone:'+7',issue:'',date:'',time:''})}}>{t("Жаңа жазылу")}</button></>:<><span className="eyebrow">{review?t('РАСТАУ АЛДЫНДА'):t('ҚАБЫЛДАУҒА ЖАЗЫЛУ')}</span><h2 id="booking-title" tabIndex={-1}>{review?t('Мәліметтерді тексеріңіз'):t('Онлайн өтінім')}</h2><p className="hint">{t("Өтінімді тіркелмей және аккаунтқа кірмей толтыра аласыз.")}</p>{loading&&<p role="status">{t("Кесте жүктелуде…")}</p>}{!loading&&!departments.length&&<p className="notice">{t("Қазіргі уақытта бөлімдердің қабылдау кестесі жабық.")}</p>}{review?<>
+      <dl className="details">{[[t('Бөлім'),t(departments.find(d=>d.id===form.departmentId)?.name||'')],[t('Аты-жөні'),form.fullName],[t('Телефон'),form.phone],[t('Күні'),dateLabel(form.date)],[t('Уақыты'),form.time+' · UTC+5'],[t('Мәселе'),form.issue]].map(([k,v])=><div key={k}><dt>{k}</dt><dd>{v}</dd></div>)}</dl>
+      {retryConfirmation&&error&&<p className="alert" role="alert">{t(error)}<br/>{t('Өтінім сақталған болуы мүмкін. Талонды алу үшін осы бетте қалып, қайталап көріңіз.')}</p>}
+      <button className="primary wide" disabled={busy} onClick={confirm}>{t(busy?'Сақталуда…':retryConfirmation?'Қайталау':'Растау және талон алу')}</button>
+      {!retryConfirmation&&<button disabled={busy} className="text-button" onClick={()=>setReview(false)}>{t("Мәліметтерді өзгерту")}</button>}
+    </>:<form onSubmit={validate}>
       <label>{t("Бөлім")}<select id="department" required disabled={loading||!departments.length} value={form.departmentId} onChange={e=>field('departmentId',e.target.value)}><option value="">{t("Бөлімді таңдаңыз")}</option>{departments.map(d=><option key={d.id} value={d.id}>{t(d.name)}</option>)}</select></label>
       {selectedDepartment&&<><p className="hint">{t(selectedDepartment.description)}</p><p className="schedule-note">{t("Қабылдау: ")}{selectedDepartment.startTime}–{selectedDepartment.breakStart}{t(" және ")}{selectedDepartment.breakEnd}–{selectedDepartment.endTime}.<br/>{t('Бұл апталық кесте. Ерекше күндердің уақытын күнтізбеден тексеріңіз.')}</p></>}
       <label>{t("Аты-жөні")}<input autoComplete="name" required minLength={3} maxLength={120} placeholder={t("Атыңыз бен тегіңіз")} value={form.fullName} onChange={e=>field('fullName',e.target.value)}/></label>
@@ -141,13 +260,15 @@ function Booking({departments,settings,loading}:{departments:Department[];settin
       {selectedDepartment&&!schedule.ready&&!schedule.error&&<p className="exception-loading" role="status">{t('Ерекше күндер тексерілуде…')}</p>}
       {schedule.error&&<p className="alert" role="alert">{t(schedule.error)}<button type="button" onClick={schedule.refresh}>{t('Қайталау')}</button></p>}
       {selectedDateException&&<p className="schedule-note">{selectedDateException.closed?t('Қабылдау жабық'):t('Осы күннің арнайы кестесі:')+' '+selectedDateException.periods.map(period=>period.start+'–'+period.end).join(' · ')+' · '+selectedDateException.slotMinutes+' '+t('минут')}</p>}
-      <ReceptionCalendar key={form.departmentId} min={today()} value={form.date} onChange={date=>field('date',date)} disabled={!selectedDepartment||!schedule.ready} weekdays={selectedDepartment?.weekdays||[1,2,3,4,5]} exceptions={schedule.exceptions} onOpen={schedule.refresh}/>
-      {slotError&&<p className="alert" role="alert">{t(slotError)}<button type="button" disabled={slotLoading} onClick={()=>{setSlotLoading(true);setSlotRetry(n=>n+1)}}>{t("Уақыттарды қайта жүктеу")}</button></p>}
-      <label>{form.departmentId==='mayor-reception'?t('Әкімнің қабылдау уақыты'):t('Қабылдау уақыты')}<select required disabled={!form.date||slotLoading} value={form.time} onChange={e=>field('time',e.target.value)}><option value="">{slotLoading&&form.date?t('Жүктелуде…'):form.date&&!slots.length?t('Бос уақыт жоқ'):t('Уақытты таңдаңыз')}</option>{slots.map(t=><option key={t}>{t}</option>)}</select></label>
+      {slotConflict&&<p ref={conflictNotice} tabIndex={-1} className="alert" role="alert">{t('Таңдалған уақыт енді қолжетімсіз.')}</p>}
+      {noAvailableTimes&&<p className="notice" role="status">{t('Бұл күні бос уақыт жоқ. Күнтізбеден басқа күнді таңдаңыз.')}</p>}
+      <ReceptionCalendar key={form.departmentId} min={today()} value={form.date} onChange={date=>field('date',date)} disabled={!selectedDepartment||!schedule.calendarReady} weekdays={selectedDepartment?.weekdays||[1,2,3,4,5]} exceptions={schedule.exceptions} onOpen={schedule.refresh}/>
+      {slotError&&<p className="alert" role="alert">{t(slotError)}<button type="button" disabled={slotLoading} onClick={refreshSlots}>{t("Уақыттарды қайта жүктеу")}</button></p>}
+      <label>{form.departmentId==='mayor-reception'?t('Әкімнің қабылдау уақыты'):t('Қабылдау уақыты')}<select required disabled={timeUnavailable} value={form.time} onChange={e=>field('time',e.target.value)}><option value="">{slotLoading&&form.date?t('Жүктелуде…'):noAvailableTimes?t('Бос уақыт жоқ'):t('Уақытты таңдаңыз')}</option>{slots.map(t=><option key={t}>{t}</option>)}</select></label>
       <p className="hint">{t("Қызылорда уақыты (UTC+5). Жазылу алдағы 90 күнге ашылады.")}</p>
-      <label className="check"><input type="checkbox" required checked={form.consent} onChange={e=>field('consent',e.target.checked)}/><span><a href="#privacy" target="_blank" rel="noreferrer">{t("Дербес деректерді өңдеу шарттарымен")}</a>{t(" таныстым және келісемін.")}</span></label>
-      <button className="primary wide" disabled={loading||!departments.length}>{t("Жазылу →")}</button>
-    </form>}</>}{error&&<p className="alert" role="alert">{t(error)}</p>}
+      <label className="check"><input type="checkbox" required disabled={!policyVersion} checked={!!acceptedPolicy} onChange={e=>acceptPolicy(e.target.checked)}/><span><a href="#privacy" target="_blank" rel="noreferrer">{t("Дербес деректерді өңдеу шарттарымен")}</a>{t(" таныстым және келісемін.")}</span></label>
+      <button className="primary wide" disabled={busy||loading||!policyVersion||!departments.length||Boolean(form.date&&timeUnavailable)}>{t("Жазылу →")}</button>
+    </form>}</>}{error&&!review&&<p className="alert" role="alert">{t(error)}</p>}
   </section>
 }
 
@@ -169,7 +290,7 @@ function Staff({user,settings,onSettings,onLogout,onPublicChanged,onPasswordChan
   const [tab,setTab]=useState('appointments'),[error,setError]=useState(''),[message,setMessage]=useState(''),[busy,setBusy]=useState(false)
   const [departments,setDepartments]=useState<Department[]>([]),[users,setUsers]=useState<User[]>([]),[appointments,setAppointments]=useState<Appointment[]>([]),[events,setEvents]=useState<{id:number;actor_name:string;action:string;target_id:string;created_at:number}[]>([])
   const [filter,setFilter]=useState({date:today(),departmentId:'',status:''})
-  const [edit,setEdit]=useState<Appointment|null>(null)
+  const [edit,setEdit]=useState<(Appointment & { originalStatus: string })|null>(null)
   const [refreshing,setRefreshing]=useState(true),[loadedFilter,setLoadedFilter]=useState<typeof filter|null>(null)
   const [newDepartmentVersion,setNewDepartmentVersion]=useState(0)
   const listReady=loadedFilter===filter&&!refreshing
@@ -197,10 +318,26 @@ function Staff({user,settings,onSettings,onLogout,onPublicChanged,onPasswordChan
       if(version===refreshVersion.current)setRefreshing(false)
     }
   },[filter,user.role])
+  const latestRefresh=useRef(refresh)
+  useEffect(()=>{latestRefresh.current=refresh},[refresh])
   useEffect(()=>{let live=true;const timer=window.setInterval(()=>refresh().catch(e=>{if(live)setError(errorMessage(e))}),60000);Promise.resolve().then(()=>{if(live)return refresh()}).catch(e=>{if(live)setError(errorMessage(e))});return()=>{live=false;invalidateRefresh();window.clearInterval(timer)}},[refresh,invalidateRefresh])
-  async function action(work:()=>Promise<unknown>,success:string){setBusy(true);setError('');setMessage('');try{await work();await refresh();await onPublicChanged();setMessage(success)}catch(e){setError(errorMessage(e))}finally{setBusy(false)}}
+  async function action(work:()=>Promise<unknown>,success:string,reload?:'staff'|'public'){
+    if(busy)return
+    setBusy(true);setError('');setMessage('')
+    try{
+      await work()
+      setMessage(success)
+      if(reload==='staff')await latestRefresh.current()
+      if(reload==='public')await Promise.all([latestRefresh.current(),onPublicChanged()])
+    }catch(e){setError(errorMessage(e))}finally{setBusy(false)}
+  }
   function csv(){const fields=[t('Талон'),t('Бөлім'),t('Аты-жөні'),t('Телефон'),t('Күні'),t('Уақыты'),t('Мәртебе'),t('Мәселе')];const cell=(v:string)=>'"'+(/^[=+@\-\t\r]/.test(v)?"'":'')+v.replaceAll('"','""')+'"';download('qabyldau.csv','\uFEFF'+[fields,...appointments.map(a=>[a.number,a.departmentName,a.fullName,a.phone,a.date,a.time,t(statuses[a.status]),a.issue])].map(row=>row.map(cell).join(';')).join('\r\n'),'text/csv;charset=utf-8')}
   const shownDepartments=user.role==='admin'?departments:departments.filter(d=>user.departmentIds.includes(d.id))
+  function openAppointment(appointment:Appointment) {
+    setError('')
+    setMessage('')
+    setEdit({...appointment,originalStatus:appointment.status})
+  }
   const sections=[
     {id:'appointments',label:'Қабылдаулар'},
     ...(user.role==='admin'?[
@@ -215,9 +352,14 @@ function Staff({user,settings,onSettings,onLogout,onPublicChanged,onPasswordChan
     ]:[]),
     {id:'security',label:'Қауіпсіздік'},
   ]
-  return <section className="container interior staff staff-shell"><StaffSidebar sections={sections} active={tab} onSelect={id=>{setTab(id);setMessage('');setError('')}}/><div className="staff-workspace"><div className="staff-heading"><div><span className="eyebrow">{t(user.role==='admin'?'ӘКІМШІ КАБИНЕТІ':'ҚЫЗМЕТКЕР КАБИНЕТІ')}</span><h1>{user.fullName}</h1></div><button className="outline" onClick={onLogout}>{t("Шығу")}</button></div>{error&&<p role="alert" className="alert">{t(error)}</p>}{message&&<p role="status" className="notice">{t(message)}</p>}
-    {tab==='appointments'&&<><div className="panel filters"><label>{t("Күні")}<input type="date" value={filter.date} onChange={e=>setFilter({...filter,date:e.target.value})}/></label><label>{t("Бөлім")}<select value={filter.departmentId} onChange={e=>setFilter({...filter,departmentId:e.target.value})}><option value="">{t("Барлық бөлімдер")}</option>{shownDepartments.map(d=><option value={d.id} key={d.id}>{t(d.name)}</option>)}</select></label><label>{t("Мәртебе")}<select value={filter.status} onChange={e=>setFilter({...filter,status:e.target.value})}><option value="">{t("Барлығы")}</option>{Object.entries(statuses).map(([k,v])=><option value={k} key={k}>{t(v)}</option>)}</select></label><button className="outline" disabled={busy} onClick={()=>action(refresh,t('Тізім жаңартылды.'))}>{t("Жаңарту")}</button><button className="outline" disabled={!listReady} onClick={csv}>{t("CSV жүктеу")}</button></div><p className="hint">{listReady?appointments.length:'…'}{t(" жазылу. Ең көбі 1000 жазба көрсетіледі; күн мен бөлім арқылы сүзіңіз.")}</p>{user.role==='staff'&&!user.departmentIds.length&&<p className="notice">{t("Сізге бөлім тағайындалмаған. Әкімшіге хабарласыңыз.")}</p>}<div className="table-wrap panel" aria-busy={refreshing}><table><thead><tr><th>{t("Талон / күн")}</th><th>{t("Азамат")}</th><th>{t("Бөлім")}</th><th>{t("Мәселе")}</th><th>{t("Мәртебе")}</th><th>{t("Әрекет")}</th></tr></thead><tbody>{visibleAppointments.map(a=><tr key={a.id}><td><strong>{a.number}</strong><br/>{a.date}<br/>{a.time}</td><td>{a.fullName}<br/>{a.phone}</td><td>{t(a.departmentName)}</td><td className="issue">{a.issue}</td><td><span className={`badge ${a.status}`}>{t(statuses[a.status])}</span></td><td><button className="outline" onClick={()=>setEdit({...a})}>{t("Ашу")}</button></td></tr>)}</tbody></table>{!visibleAppointments.length&&<p className="empty" role="status">{refreshing?t('Тізім жүктелуде…'):listReady?t('Бұл сүзгі бойынша жазылу жоқ.'):t('Тізім жүктелмеді. «Жаңарту» батырмасын басыңыз.')}</p>}</div></>}
-    {tab==='departments'&&<><div className="notice">{t("Әр бөлімнің қабылдауы бөлек. Кестедегі уақыттар UTC+5 бойынша көрсетіледі. Кестені өзгерту бұрын берілген талондарды өзгертпейді.")}</div><DepartmentEditor key={'new-'+newDepartmentVersion} onSave={d=>action(async()=>{await api('/api/admin/departments',d);setNewDepartmentVersion(n=>n+1)},t('Бөлім қосылды.'))} busy={busy}/>{departments.map(d=><DepartmentEditor key={d.id+JSON.stringify(d)} initial={d} onSave={v=>action(()=>api('/api/admin/departments',v),t('Бөлім сақталды.'))} busy={busy}/>)}</>}
+  return <section className="container interior staff staff-shell"><StaffSidebar sections={sections} active={tab} onSelect={id=>{setTab(id);setMessage('');setError('')}}/><div className="staff-workspace">
+    <div className="staff-heading">
+      <div><span className="eyebrow">{t(user.role==='admin'?'ӘКІМШІ КАБИНЕТІ':'ҚЫЗМЕТКЕР КАБИНЕТІ')}</span><h1>{user.fullName}</h1></div>
+      <div className="staff-heading-actions"><StaffNotifications onAppointment={openAppointment}/><button className="outline staff-logout" onClick={onLogout}>{t("Шығу")}</button></div>
+    </div>
+    {error&&<p role="alert" className="alert">{t(error)}</p>}{message&&<p role="status" className="notice">{t(message)}</p>}
+    {tab==='appointments'&&<><div className="panel filters"><label>{t("Күні")}<input type="date" value={filter.date} onChange={e=>setFilter({...filter,date:e.target.value})}/></label><label>{t("Бөлім")}<select value={filter.departmentId} onChange={e=>setFilter({...filter,departmentId:e.target.value})}><option value="">{t("Барлық бөлімдер")}</option>{shownDepartments.map(d=><option value={d.id} key={d.id}>{t(d.name)}</option>)}</select></label><label>{t("Мәртебе")}<select value={filter.status} onChange={e=>setFilter({...filter,status:e.target.value})}><option value="">{t("Барлығы")}</option>{Object.entries(statuses).map(([k,v])=><option value={k} key={k}>{t(v)}</option>)}</select></label><button className="outline" disabled={busy} onClick={()=>action(refresh,t('Тізім жаңартылды.'))}>{t("Жаңарту")}</button><button className="outline" disabled={!listReady} onClick={csv}>{t("CSV жүктеу")}</button></div><p className="hint">{listReady?appointments.length:'…'}{t(" жазылу. Ең көбі 1000 жазба көрсетіледі; күн мен бөлім арқылы сүзіңіз.")}</p>{user.role==='staff'&&!user.departmentIds.length&&<p className="notice">{t("Сізге бөлім тағайындалмаған. Әкімшіге хабарласыңыз.")}</p>}<div className="table-wrap panel" aria-busy={refreshing}><table><thead><tr><th>{t("Талон / күн")}</th><th>{t("Азамат")}</th><th>{t("Бөлім")}</th><th>{t("Мәселе")}</th><th>{t("Мәртебе")}</th><th>{t("Әрекет")}</th></tr></thead><tbody>{visibleAppointments.map(a=><tr key={a.id}><td><strong>{a.number}</strong><br/>{a.date}<br/>{a.time}</td><td>{a.fullName}<br/>{a.phone}</td><td>{t(a.departmentName)}</td><td className="issue">{a.issue}</td><td><span className={`badge ${a.status}`}>{t(statuses[a.status])}</span></td><td><button className="outline" onClick={()=>openAppointment(a)}>{t("Ашу")}</button></td></tr>)}</tbody></table>{!visibleAppointments.length&&<p className="empty" role="status">{refreshing?t('Тізім жүктелуде…'):listReady?t('Бұл сүзгі бойынша жазылу жоқ.'):t('Тізім жүктелмеді. «Жаңарту» батырмасын басыңыз.')}</p>}</div></>}
+    {tab==='departments'&&<><div className="notice">{t("Әр бөлімнің қабылдауы бөлек. Кестедегі уақыттар UTC+5 бойынша көрсетіледі. Кестені өзгерту бұрын берілген талондарды өзгертпейді.")}</div><DepartmentEditor key={'new-'+newDepartmentVersion} onSave={d=>action(async()=>{await api('/api/admin/departments',d);setNewDepartmentVersion(n=>n+1)},t('Бөлім қосылды.'),'public')} busy={busy}/>{departments.map(d=><DepartmentEditor key={d.id+JSON.stringify(d)} initial={d} onSave={v=>action(()=>api('/api/admin/departments',v),t('Бөлім сақталды.'),'public')} busy={busy}/>)}</>}
     {tab==='users'&&<><p className="notice">{t("Қызметкердің бөлімдерін таңдап, «Рұқсат беру» батырмасын басыңыз. Қажет емес аккаунттың кіруін жабуға немесе аккаунтты өшіруге болады. Екі жағдайда да оның ашық сессиялары тоқтатылады.")}</p>{users.map(u=><UserEditor key={u.id} user={u} departments={departments} onSave={async data=>{
       const result=await api<{user:User}>(`/api/admin/users/${u.id}`,data,'PATCH')
       setUsers(current=>current.map(item=>item.id===result.user.id?result.user:item))
@@ -229,11 +371,21 @@ function Staff({user,settings,onSettings,onLogout,onPublicChanged,onPasswordChan
     {tab==='security'&&<Security admin={user.role==='admin'} users={users} onChanged={onPasswordChanged}/>}
     {tab==='operations'&&user.role==='admin'&&<Operations/>}
     {tab==='privacy'&&user.role==='admin'&&<PrivacyEditor/>}
-    {tab==='settings'&&<SettingsEditor initial={settings} busy={busy} onSave={s=>action(async()=>{await api('/api/admin/settings',{organization:s.organization,address:s.address,phone:s.phone});onSettings(s)},t('Ұйым баптаулары сақталды.'))}/>}
+    {tab==='settings'&&<SettingsEditor initial={settings} busy={busy} onSave={s=>action(async()=>{await api('/api/admin/settings',{organization:s.organization,address:s.address,phone:s.phone});onSettings(s)},t('Ұйым баптаулары сақталды.'),'public')}/>}
     {tab==='statistics'&&user.role==='admin'&&<Statistics departments={departments}/>}
     {tab==='special-days'&&user.role==='admin'&&<SpecialDays departments={departments} onAppointments={(date,departmentId)=>{setFilter({date,departmentId,status:'scheduled'});setTab('appointments')}}/>}
     {tab==='audit'&&<div className="table-wrap panel"><table><thead><tr><th>{t("Уақыты · UTC+5")}</th><th>{t("Қызметкер")}</th><th>{t("Әрекет")}</th><th>{t("Нысан ID")}</th></tr></thead><tbody>{events.map(e=><tr key={e.id}><td>{new Intl.DateTimeFormat(locale(),{dateStyle:'short',timeStyle:'short',timeZone:'Asia/Qyzylorda'}).format(e.created_at)}</td><td>{e.actor_name||t('Азамат / жүйе')}</td><td>{e.action}</td><td className="break">{e.target_id}</td></tr>)}</tbody></table><p className="hint">{t("Соңғы 200 әрекет көрсетіледі.")}</p></div>}
-    {edit&&<Modal label="edit-title" onClose={()=>setEdit(null)} busy={busy}><h2 id="edit-title">{edit.number} · {edit.fullName}</h2><p className="preserve">{edit.issue}</p><form onSubmit={e=>{e.preventDefault();action(async()=>{await api(`/api/staff/appointments/${edit.id}`,{status:edit.status,note:edit.note},'PATCH');setEdit(null)},t('Жазылу жаңартылды.'))}}><label>{t("Мәртебе")}<select value={edit.status} onChange={e=>setEdit({...edit,status:e.target.value})}>{Object.entries(statuses).map(([k,v])=><option key={k} value={k} disabled={appointments.find(a=>a.id===edit.id)?.status==='cancelled'&&k!=='cancelled'}>{t(v)}</option>)}</select></label><label>{t("Ішкі ескерту")}<textarea rows={4} maxLength={2000} value={edit.note} onChange={e=>setEdit({...edit,note:e.target.value})}/></label><button className="primary" disabled={busy}>{t("Сақтау")}</button></form>{error&&<p className="alert" role="alert">{t(error)}</p>}</Modal>}
+    {edit&&<Modal label="edit-title" onClose={()=>setEdit(null)} busy={busy}>
+      <h2 id="edit-title">{edit.number} · {edit.fullName}</h2>
+      <dl className="staff-appointment-details">
+        <dt>{t('Бөлім')}</dt><dd>{t(edit.departmentName)}</dd>
+        <dt>{t('Қабылдау күні')}</dt><dd>{dateLabel(edit.date)} · {edit.time}</dd>
+        <dt>{t('Телефон')}</dt><dd>{edit.phone}</dd>
+      </dl>
+      <p className="preserve">{edit.issue}</p>
+      <form onSubmit={e=>{e.preventDefault();action(async()=>{await api(`/api/staff/appointments/${edit.id}`,{status:edit.status,note:edit.note},'PATCH');setEdit(null)},t('Жазылу жаңартылды.'),'staff')}}><label>{t("Мәртебе")}<select value={edit.status} onChange={e=>setEdit({...edit,status:e.target.value})}>{Object.entries(statuses).map(([k,v])=><option key={k} value={k} disabled={edit.originalStatus==='cancelled'&&k!=='cancelled'}>{t(v)}</option>)}</select></label><label>{t("Ішкі ескерту")}<textarea rows={4} maxLength={2000} value={edit.note} onChange={e=>setEdit({...edit,note:e.target.value})}/></label><button className="primary" disabled={busy}>{t("Сақтау")}</button></form>
+      {error&&<p className="alert" role="alert">{t(error)}</p>}
+    </Modal>}
   </div></section>
 }
 
@@ -281,7 +433,7 @@ function UserEditor({user,departments,onSave,onDelete}:{user:User;departments:De
     <fieldset disabled={busy}><legend>{t("Рұқсат берілетін бөлімдер")}</legend>{departments.map(d=><label className="check" key={d.id}><input type="checkbox" checked={ids.includes(d.id)} onChange={e=>{setIds(e.target.checked?[...ids,d.id]:ids.filter(id=>id!==d.id));setMessage('');setError('')}}/>{t(d.name)}</label>)}</fieldset>
     <div className="actions">{user.status!=='active'&&<button type="button" className="primary" disabled={busy} onClick={()=>void save('active')}>{busy?t('Сақталуда…'):t('Рұқсат беру')}</button>}<button type="submit" className={user.status==='active'?'primary':'outline'} disabled={busy}>{busy?t('Сақталуда…'):t('Өзгерістерді сақтау')}</button>{user.status!=='disabled'&&<button type="button" className="danger" disabled={busy} onClick={()=>void save('disabled')}>{t("Кіруді жабу")}</button>}<button type="button" className="outline delete-account" disabled={busy} onClick={()=>{setError('');setDeleteOpen(true)}}>{t("Аккаунтты өшіру")}</button></div>
     {error&&<p className="alert" role="alert">{t(error)}</p>}{message&&<p className="notice" role="status">{t(message)}</p>}
-  </form>}{deleteOpen&&<Modal label={'delete-user-'+user.id} onClose={()=>{if(!busy){setDeleteOpen(false);setError('')}}}>
+  </form>}{deleteOpen&&<Modal label={'delete-user-'+user.id} busy={busy} onClose={()=>{if(!busy){setDeleteOpen(false);setError('')}}}>
     <h2 id={'delete-user-'+user.id}>{t("Аккаунтты өшіру керек пе?")}</h2>
     <p><strong>{user.fullName}</strong> ({user.username})</p>
     <p>{t("Аккаунт пен оның бөлімдерге рұқсаттары өшіріледі, барлық сессиялары тоқтайды. Азаматтардың қабылдауға жазылулары мен әрекеттер журналы сақталады.")}</p>

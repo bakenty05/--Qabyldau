@@ -2,14 +2,13 @@ import { useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import { api, errorMessage } from './api'
 import { t } from './i18n'
-import { addDays, formatReceptionDate } from './reception-calendar'
+import { addDays, formatReceptionDate, receptionToday as today } from './reception-calendar'
 import type { ReceptionException } from './reception-calendar'
 import './special-days.css'
 
 type Rule=ReceptionException&{id:string;departmentId:string;note:string;scheduledCount:number}
 type Draft={id?:string;date:string;departmentId:string;closed:boolean;periods:{start:string;end:string}[];slotMinutes:number;note:string}
 const blank=(departmentId=''):Draft=>({date:'',departmentId,closed:true,periods:[{start:'09:30',end:'12:30'}],slotMinutes:30,note:''})
-function today(){return new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Qyzylorda',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date())}
 
 export default function SpecialDays({departments,onAppointments}:{departments:{id:string;name:string;active:boolean;slotMinutes:number}[];onAppointments:(date:string,departmentId:string)=>void}) {
   const [draft,setDraft]=useState<Draft>(()=>blank())

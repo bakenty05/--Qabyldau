@@ -1,10 +1,10 @@
 import { createServer } from 'node:http'
 import { readFile } from 'node:fs/promises'
 import { resolve, extname, sep } from 'node:path'
-import { randomUUID, randomInt } from 'node:crypto'
+import { createHmac, randomUUID, randomInt } from 'node:crypto'
 import { gzip } from 'node:zlib'
 import { promisify } from 'node:util'
-import { openStore, digest, token, passwordHash, verifyPassword, publicUser, transaction, audit, slotsFor, localDate, DEFAULT_PRIVACY_TEXT } from './store.mjs'
+import { openStore, digest, token, passwordHash, verifyPassword, publicUser, transaction, audit, slotsFor, localDate } from './store.mjs'
 import { statistics } from './statistics.mjs'
 import { validDate, addDateDays, publicException, effectiveExceptions, receptionSchedule, validPeriods } from './schedule.mjs'
 import { issuePasswordReset, replacePassword } from './passwords.mjs'
@@ -15,8 +15,14 @@ const fail = (status, message) => { throw new HttpError(status, message) }
 const text = (value, min, max) => typeof value === 'string' && value.trim().length >= min && value.trim().length <= max
 const compress = promisify(gzip)
 const safeUser = (db, user) => ({ ...publicUser(user), departmentIds: db.prepare('SELECT department_id FROM staff_departments WHERE user_id=?').all(user.id).map(x => x.department_id) })
-const appointment = row => ({ id: row.id, number: `A-${String(row.sequence).padStart(4,'0')}`, departmentId: row.department_id, departmentName: row.department_name, fullName: row.full_name, phone: row.phone, issue: row.issue, date: row.date, time: row.time, status: row.status, note: row.note, createdAt: row.created_at })
+const appointmentNumber = sequence => `A-${String(sequence).padStart(4,'0')}`
+const appointment = row => ({ id: row.id, number: appointmentNumber(row.sequence), departmentId: row.department_id, departmentName: row.department_name, fullName: row.full_name, phone: row.phone, issue: row.issue, date: row.date, time: row.time, status: row.status, note: row.note, createdAt: row.created_at })
 const appointmentSelect = 'SELECT a.*, d.name AS department_name FROM appointments a JOIN departments d ON d.id=a.department_id'
+function bookingCode(requestKey, id) {
+  // Reproduce the original code using the client's secret and a server-generated appointment ID.
+  const code = createHmac('sha256', Buffer.from(requestKey, 'hex')).update(id).digest().readUIntBE(0, 6)
+  return String(code % 1_000_000).padStart(6, '0')
+}
 const department = row => ({ id: row.id, name: row.name, description: row.description, active: !!row.active, weekdays: JSON.parse(row.weekdays), startTime: row.start_time, endTime: row.end_time, breakStart: row.break_start, breakEnd: row.break_end, slotMinutes: row.slot_minutes })
 
 export function createApp({ db = openStore(), origin = process.env.APP_ORIGIN || 'http://127.0.0.1:5173', production = process.env.NODE_ENV === 'production', staticDir = resolve('dist'), allowTestOrigin = false, operations = null } = {}) {
@@ -46,7 +52,14 @@ export function createApp({ db = openStore(), origin = process.env.APP_ORIGIN ||
   async function body(req) {
     if (!req.headers['content-type']?.startsWith('application/json')) fail(415, 'JSON қажет.')
     let size = 0; const chunks = []
-    for await (const chunk of req) { size += chunk.length; if (size > 128000) fail(413, 'Сұрау тым үлкен.'); chunks.push(chunk) }
+    for await (const chunk of req.iterator({destroyOnReturn:false})) {
+      size += chunk.length
+      if (size > 128000) {
+        req.resume()
+        fail(413, 'Сұрау тым үлкен.')
+      }
+      chunks.push(chunk)
+    }
     try { const value = JSON.parse(Buffer.concat(chunks).toString()); if (!value || typeof value !== 'object' || Array.isArray(value)) throw Error(); return value }
     catch { fail(400, 'Сұрау пішімі дұрыс емес.') }
   }
@@ -140,28 +153,47 @@ export function createApp({ db = openStore(), origin = process.env.APP_ORIGIN ||
           return send(res,200,{exceptions:effectiveExceptions(db,departmentId,from,to)})
         }
         if (path === '/api/appointments' && method === 'POST') {
-          limit(`booking:${ip}`,20,3600000)
           const b = await body(req)
           if (!text(b.fullName,3,120) || b.fullName.trim().split(/\s+/).length < 2 || !text(b.issue,10,2000) || typeof b.phone !== 'string' || !/^\+7\d{10}$/.test(b.phone) || b.consent !== true || typeof b.departmentId !== 'string' || typeof b.date !== 'string' || typeof b.time !== 'string') fail(400,'Аты-жөніңізді, телефонды, мәселені және деректерді өңдеуге келісімді тексеріңіз.')
-          const policy = currentPolicy(db)
-          if (b.consentVersion!==undefined && b.consentVersion!==policy.version) fail(409,'Деректерді өңдеу шарттары жаңарды. Шарттарды қайта оқып, келісімді растаңыз.')
-          const consentText = b.consentLanguage==='ru' && policy.textRu ? policy.textRu : policy.text
-          const id = randomUUID()
-          let accessToken
-          transaction(db, () => {
-            const d = db.prepare('SELECT * FROM departments WHERE id=?').get(b.departmentId)
-            if (!slotsFor(db,d,b.date).includes(b.time)) fail(409,'Таңдалған уақыт бос емес. Басқа уақытты таңдаңыз.')
+          const {requestKey, departmentId, phone, date, time, consentVersion} = b
+          if (requestKey !== undefined && (typeof requestKey !== 'string' || !/^[a-f0-9]{64}$/.test(requestKey))) fail(400,'Сұрау пішімі дұрыс емес.')
+          const fullName = b.fullName.trim(), issue = b.issue.trim()
+          const language = b.consentLanguage === 'ru' ? 'ru' : 'kk'
+          const keyHash = requestKey && digest(requestKey)
+          const payloadHash = keyHash && digest(JSON.stringify({departmentId, fullName, phone, issue, date, time, consentVersion, language}))
+          const previousRequest = keyHash ? db.prepare('SELECT appointment_id, payload_hash FROM appointment_requests WHERE key_hash=?') : null
+          const replay = previous => {
+            if (previous.payload_hash !== payloadHash) fail(409,'Сұрау деректері өзгерді. Мәліметтерді қайта тексеріңіз.')
+            return {id:previous.appointment_id, accessToken:bookingCode(requestKey, previous.appointment_id), status:200}
+          }
+          const previous = previousRequest?.get(keyHash)
+          if (!previous) limit(`booking:${ip}`,20,3600000)
+          const result = previous ? replay(previous) : transaction(db, () => {
+            const concurrent = previousRequest?.get(keyHash)
+            if (concurrent) return replay(concurrent)
+            const policy = currentPolicy(db)
+            if (consentVersion !== undefined && consentVersion !== policy.version) fail(409,'Деректерді өңдеу шарттары жаңарды. Шарттарды қайта оқып, келісімді растаңыз.')
+            const consentText = language === 'ru' && policy.textRu ? policy.textRu : policy.text
+            const d = db.prepare('SELECT * FROM departments WHERE id=?').get(departmentId)
+            if (!slotsFor(db,d,date).includes(time)) fail(409,'Таңдалған уақыт бос емес. Басқа уақытты таңдаңыз.')
             // A phone can have several tickets; each must have a different short code.
-            let attempts = 0
+            const existingCode = db.prepare('SELECT 1 FROM appointments WHERE phone=? AND access_hash=?')
+            let attempts = 0, id, accessToken, accessHash
             do {
               if (++attempts > 100) fail(503,'Код жасау мүмкін болмады. Қайта көріңіз.')
-              accessToken = String(randomInt(1_000_000)).padStart(6,'0')
-            } while (db.prepare('SELECT 1 FROM appointments WHERE phone=? AND access_hash=?').get(b.phone,digest(accessToken)))
-            db.prepare('INSERT INTO appointments(id,access_hash,department_id,full_name,phone,issue,date,time,slot_minutes,consent_text,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)').run(id,digest(accessToken),b.departmentId,b.fullName.trim(),b.phone,b.issue.trim(),b.date,b.time,receptionSchedule(db,d,b.date).slotMinutes,consentText,Date.now(),Date.now())
-            db.prepare('UPDATE appointments SET consent_version=? WHERE id=?').run(policy.version,id)
+              id = randomUUID()
+              accessToken = requestKey ? bookingCode(requestKey, id) : String(randomInt(1_000_000)).padStart(6,'0')
+              accessHash = digest(accessToken)
+            } while (existingCode.get(phone,accessHash))
+            const now = Date.now()
+            db.prepare('INSERT INTO appointments(id,access_hash,department_id,full_name,phone,issue,date,time,slot_minutes,consent_text,consent_version,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id,accessHash,departmentId,fullName,phone,issue,date,time,receptionSchedule(db,d,date).slotMinutes,consentText,policy.version,now,now)
+            if (keyHash) db.prepare('INSERT INTO appointment_requests(key_hash,payload_hash,appointment_id) VALUES (?,?,?)').run(keyHash,payloadHash,id)
+            db.prepare('INSERT INTO appointment_notifications(appointment_id) VALUES (?)').run(id)
             audit(db,null,'appointment.created',id)
+            return {id,accessToken,status:201}
           })
-          return send(res,201,{ appointment: appointment(db.prepare(`${appointmentSelect} WHERE a.id=?`).get(id)), accessToken })
+          const receipt = appointment(db.prepare(`${appointmentSelect} WHERE a.id=?`).get(result.id))
+          return send(res,result.status,{ appointment: {...receipt, note:''}, accessToken:result.accessToken })
         }
         const ticketMatch = /^\/api\/tickets\/(lookup|[a-f0-9-]{36})(\/(?:cancel|feedback))?$/.exec(path)
         if (ticketMatch && ['POST'].includes(method)) {
@@ -190,7 +222,7 @@ export function createApp({ db = openStore(), origin = process.env.APP_ORIGIN ||
               audit(db,null,'appointment.feedback',row.id)
             })
           }
-          if (ticketMatch[2] === '/cancel') {
+          if (ticketMatch[2] === '/cancel' && row.status !== 'cancelled') {
             if (row.status !== 'scheduled' || new Date(`${row.date}T${row.time}:00+05:00`) <= new Date()) fail(409,'Бұл жазылудан бас тарту мүмкін емес.')
             transaction(db,()=>{ db.prepare("UPDATE appointments SET status='cancelled',updated_at=? WHERE id=?").run(Date.now(),row.id); audit(db,null,'appointment.cancelled',row.id) })
             row.status = 'cancelled'
@@ -247,7 +279,7 @@ export function createApp({ db = openStore(), origin = process.env.APP_ORIGIN ||
         if (path === '/api/auth/register' && method === 'POST') {
           limit(`register:${ip}`,10,3600000)
           const b = await body(req), username = typeof b.username === 'string' ? b.username.trim().toLowerCase() : ''
-          if (!/^[a-z0-9._-]{3,40}$/.test(username) || !text(b.fullName,3,120) || !text(b.password,15,128) || b.governmentEmployee !== true) fail(400,'Логин: 3–40 латын таңбасы. Құпиясөз: 15–128 таңба. Қызметкер белгісін растаңыз.')
+          if (!/^[a-z0-9._-]{3,40}$/.test(username) || !text(b.fullName,3,120) || !validNewPassword(b.password) || b.governmentEmployee !== true) fail(400,'Логин: 3–40 латын таңбасы. Құпиясөз: 15–128 таңба. Қызметкер белгісін растаңыз.')
           const id = randomUUID(), hash = passwordHash(b.password)
           let admin = false
           transaction(db,()=>{
@@ -278,6 +310,36 @@ export function createApp({ db = openStore(), origin = process.env.APP_ORIGIN ||
           if (raw) db.prepare('DELETE FROM sessions WHERE token_hash=?').run(digest(raw))
           clearCookie(res)
           return send(res,200,{ ok:true })
+        }
+        if (path === '/api/staff/notifications' && method === 'GET') {
+          const user = authenticate(req)
+          const rows = db.prepare(`
+            SELECT a.id, a.sequence, a.date, a.time, d.name AS department_name,
+              r.appointment_id IS NULL AS unread,
+              COUNT(*) FILTER (WHERE r.appointment_id IS NULL) OVER () AS unread_count
+            FROM appointment_notifications n
+            JOIN appointments a ON a.id=n.appointment_id
+            JOIN departments d ON d.id=a.department_id
+            LEFT JOIN appointment_notification_reads r ON r.appointment_id=a.id AND r.user_id=?
+            WHERE ?='admin' OR a.department_id IN (SELECT department_id FROM staff_departments WHERE user_id=?)
+            ORDER BY unread DESC,a.sequence DESC LIMIT 20
+          `).all(user.id,user.role,user.id)
+          return send(res,200,{
+            unreadCount: rows[0]?.unread_count ?? 0,
+            notifications: rows.map(row=>({
+              id: row.id, number: appointmentNumber(row.sequence), departmentName: row.department_name,
+              date: row.date, time: row.time, unread: Boolean(row.unread),
+            })),
+          })
+        }
+        const notificationMatch = /^\/api\/staff\/notifications\/([a-f0-9-]{36})\/read$/.exec(path)
+        if (notificationMatch && method === 'POST') {
+          const {user} = await staffBody(req)
+          const row = db.prepare(`${appointmentSelect} JOIN appointment_notifications n ON n.appointment_id=a.id WHERE a.id=?`).get(notificationMatch[1])
+          if (!row) fail(404,'Жазылу табылмады.')
+          canAccess(user,row.department_id)
+          db.prepare('INSERT INTO appointment_notification_reads(user_id,appointment_id) VALUES (?,?) ON CONFLICT DO NOTHING').run(user.id,row.id)
+          return send(res,200,{ appointment: appointment(row) })
         }
         if (path === '/api/staff/appointments' && method === 'GET') {
           const u = authenticate(req), clauses = [], args = []
@@ -397,7 +459,6 @@ export function createApp({ db = openStore(), origin = process.env.APP_ORIGIN ||
         }
         if (path === '/api/settings' && method === 'GET') {
           const settings = Object.fromEntries(db.prepare('SELECT key,value FROM app_settings').all().map(r=>[r.key,r.value]))
-          if (!settings.privacyText?.trim()) settings.privacyText = DEFAULT_PRIVACY_TEXT
           const policy=currentPolicy(db)
           settings.privacyText=policy.text
           settings.privacyTextRu=policy.textRu
