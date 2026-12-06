@@ -5,9 +5,9 @@ import { request as httpRequest } from 'node:http'
 import { createApp } from './app.mjs'
 import { openStore, passwordHash, digest, token, localDate, slotsFor, verifyPassword, DEFAULT_PRIVACY_TEXT } from './store.mjs'
 
-async function fixture(t) {
+async function fixture(t, appOptions = {}) {
   const db=openStore(':memory:')
-  const {server}=createApp({db,origin:'http://localhost:5173'})
+  const {server}=createApp({db,origin:'http://localhost:5173',...appOptions})
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve))
   t.after(async()=>{await new Promise(resolve=>server.close(resolve));db.close()})
   const url=`http://127.0.0.1:${server.address().port}`
@@ -32,6 +32,20 @@ async function fixture(t) {
   const booking=departmentId=>({departmentId,fullName:'Тест Азамат',phone:'+77771234567',issue:'Тест үшін жазылған мәселе',date:tomorrow,time:'09:30',consent:true})
   return {db,server,url,request,addUser,addDepartment,booking,tomorrow}
 }
+
+test('public booking accepts both Render and the configured frontend origin in production',async t=>{
+  const renderUrl='https://qabyldau.onrender.com'
+  const frontend='https://qabyldau.example.com'
+  const f=await fixture(t,{production:true,renderUrl,origin:`${frontend}/`})
+  const request=(path,data,Origin)=>f.request(path,data,{headers:{Origin}})
+  const booking=f.booking(f.addDepartment())
+
+  assert.equal((await request('/api/appointments',booking,'https://other.example')).status,403)
+  assert.equal((await request('/api/appointments',booking,'null')).status,403)
+  assert.equal((await request('/api/appointments',booking,renderUrl)).status,201)
+  assert.equal((await request('/api/appointments',{...booking,time:'10:00'},frontend)).status,201)
+  assert.equal((await request('/api/admin/settings',{},renderUrl)).status,401)
+})
 
 test('malformed phone values are validation errors and never create a booking',async t=>{
   const f=await fixture(t),d=f.addDepartment()

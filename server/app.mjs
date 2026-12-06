@@ -25,9 +25,11 @@ function bookingCode(requestKey, id) {
 }
 const department = row => ({ id: row.id, name: row.name, description: row.description, active: !!row.active, weekdays: JSON.parse(row.weekdays), startTime: row.start_time, endTime: row.end_time, breakStart: row.break_start, breakEnd: row.break_end, slotMinutes: row.slot_minutes })
 
-export function createApp({ db = openStore(), origin = process.env.APP_ORIGIN || 'http://127.0.0.1:5173', production = process.env.NODE_ENV === 'production', staticDir = resolve('dist'), allowTestOrigin = false, operations = null } = {}) {
-  if (production && !origin.startsWith('https://')) throw new Error('Production requires APP_ORIGIN=https://your-domain')
-  const allowedOrigins = new Set([origin, ...(!production ? ['http://localhost:5173','http://127.0.0.1:3001','http://localhost:3001'] : [])])
+export function createApp({ db = openStore(), renderUrl = process.env.RENDER_EXTERNAL_URL, origin = process.env.APP_ORIGIN || renderUrl || 'http://127.0.0.1:5173', production = process.env.NODE_ENV === 'production', staticDir = resolve('dist'), allowTestOrigin = false, operations = null } = {}) {
+  const appUrl = new URL(origin)
+  if (production && appUrl.protocol !== 'https:') throw new Error('Production requires APP_ORIGIN=https://your-domain')
+  const allowedOrigins = new Set([appUrl.origin, ...(!production ? ['http://localhost:5173','http://127.0.0.1:3001','http://localhost:3001'] : [])])
+  if (renderUrl) allowedOrigins.add(new URL(renderUrl).origin)
   const send = (res, status, value) => { res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(value)) }
   const limit = (key, max, ms) => {
     const now = Date.now()
@@ -88,7 +90,7 @@ export function createApp({ db = openStore(), origin = process.env.APP_ORIGIN ||
     res.setHeader('Content-Security-Policy', "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
     if (production) res.setHeader('Strict-Transport-Security','max-age=31536000')
     try {
-      const url = new URL(req.url, origin), path = url.pathname, method = req.method
+      const url = new URL(req.url, appUrl), path = url.pathname, method = req.method
       if (path.startsWith('/api/')) {
         if (!['GET','HEAD'].includes(method) && !allowedOrigins.has(req.headers.origin) && !allowTestOrigin) fail(403, 'Сұрау көзі расталмады.')
         const ip = req.socket.remoteAddress || 'unknown'
